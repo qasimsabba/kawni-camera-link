@@ -87,6 +87,7 @@ jobs:
     # Windows and macOS minutes cost 2x and 10x: build these only on demand.
     if: ${{ github.event_name == 'workflow_dispatch' && github.repository_owner == 'qasimsabba' }}
     runs-on: windows-latest
+    timeout-minutes: 45
     outputs:
       built: ${{ steps.sdk.outputs.have }}
     env:
@@ -183,7 +184,9 @@ jobs:
           function Listening { try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 http://127.0.0.1:47615/status).Content -match '"type":"status"' } catch { $false } }
           function WaitFor($what, [scriptblock]$ok) { for ($i = 0; $i -lt 40; $i++) { if (& $ok) { return } ; Start-Sleep -Milliseconds 500 }; throw "Timed out: $what" }
           foreach ($round in "install", "update") {
-            $p = Start-Process out/KawniCameraLink-Setup.exe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru -Wait
+            # -Wait would also wait for the helper the installer starts (it never exits), so wait for setup alone.
+            $p = Start-Process out/KawniCameraLink-Setup.exe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
+            if (-not $p.WaitForExit(300000)) { $p.Kill(); throw "Setup ($round) did not finish in 5 minutes" }
             if ($p.ExitCode -ne 0) { throw "Setup ($round) ended with $($p.ExitCode)" }
             if (-not (Test-Path (Join-Path $dir "Kawni Camera Link.exe"))) { throw "Not installed in $dir" }
             if (-not (Test-Path (Join-Path $dir "CrAdapter"))) { throw "CrAdapter missing in $dir" }
