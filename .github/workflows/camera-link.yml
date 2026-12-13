@@ -121,12 +121,14 @@ jobs:
             echo "No Sony SDK (no secret, no matching asset on the sony-sdk release): skipping the real build."
             echo "have=0" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          mkdir sdk-unpacked && unzip -q sdk.zip -d sdk-unpacked
+          # Windows runners no longer ship unzip; 7-Zip is there instead.
+          unz() { if command -v unzip >/dev/null 2>&1; then unzip -q "$1" -d "$2"; else 7z x -y -bd -o"$2" "$1" >/dev/null; fi; }
+          mkdir sdk-unpacked && unz sdk.zip sdk-unpacked
           HDR=$(find sdk-unpacked -path '*app/CRSDK/CameraRemote_SDK.h' | head -1)
           if [ -z "$HDR" ]; then
             INNER=$(find sdk-unpacked -name 'RemoteCli*.zip' | head -1)
             test -n "$INNER" || { echo "No app/CRSDK/CameraRemote_SDK.h or RemoteCli.zip in the zip"; exit 1; }
-            mkdir sdk-inner && unzip -q "$INNER" -d sdk-inner
+            mkdir sdk-inner && unz "$INNER" sdk-inner
             HDR=$(find sdk-inner -path '*app/CRSDK/CameraRemote_SDK.h' | head -1)
           fi
           test -n "$HDR" || { echo "No app/CRSDK/CameraRemote_SDK.h in the zip"; exit 1; }
