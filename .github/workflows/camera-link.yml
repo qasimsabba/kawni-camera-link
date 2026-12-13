@@ -1,0 +1,353 @@
+# Kawni Camera Link helper (tools/camera-link).
+#
+#  * `test` runs on every change under tools/camera-link: it builds the helper
+#    with no Sony SDK and runs its checks. Nothing from Sony is needed.
+#  * `windows` and `macos` build the real helper. They need Sony's Camera
+#    Remote SDK, which is under Sony's licence and is NEVER in git. Each job
+#    downloads its SDK zip from a private place you choose, named by a secret
+#    (see "INPUT" below). A job with no secret set is skipped.
+#
+# What comes out (Actions > Camera link helper > Run workflow):
+#  * KawniCameraLink-Setup.exe: the one Windows download, an installer (Inno Setup, free) that needs no
+#    admin rights, starts the program at sign-in and removes it from Settings > Apps.
+#  * KawniCameraLink-mac.zip: the Mac app (Intel and Apple silicon), signed ad hoc.
+#  Both are kept in the run's "Artifacts", and the `publish` job puts them on a PUBLIC GitHub release of
+#  one small public repository (CAMERA_LINK_RELEASE_REPO, default qasimsabba/kawni-camera-link), whose
+#  releases/latest/download/<file> addresses are what On set's download buttons open
+#  (src/admin/config/camera-link.ts). Publishing needs the CAMERA_LINK_RELEASE_TOKEN secret below.
+#
+# INPUT (repository secrets, Settings > Secrets and variables > Actions):
+#   SONY_SDK_WIN_ZIP_URL   https URL of Sony's Windows SDK zip, as downloaded from Sony
+#                          (CrSDK_v2.02.00_..._Win64.zip). The zip may hold the SDK folder
+#                          directly or inside one folder: the job finds the folder that
+#                          contains  app/CRSDK/CameraRemote_SDK.h  and  external/crsdk/.
+#   SONY_SDK_MAC_ZIP_URL   the same for macOS (CrSDK_v2.xx_..._Mac.zip).
+#   SONY_SDK_AUTH_HEADER   optional: a full header line for a private URL, e.g.
+#                          "Authorization: Bearer <token>" or "x-api-key: <key>".
+#   SONY_SDK_WIN_SHA256 / SONY_SDK_MAC_SHA256   optional: the zip's SHA-256, checked if set.
+#   CAMERA_LINK_RELEASE_TOKEN  a fine-grained GitHub token with "Contents: Read and write" on the public
+#                          downloads repository only. Not set: nothing is published (the artifacts still are).
+# And one repository VARIABLE (Settings > Secrets and variables > Actions > Variables):
+#   CAMERA_LINK_DOMAINS    page domains that may talk to the helper, comma separated, e.g.
+#                          "kawni.app,your-admin-domain.com" (a domain also allows its sub-domains).
+#                          Not set: kawni.app only. Spaces after the commas are fine.
+#                          Pages on this computer need --fake or --allow-origin.
+#   CAMERA_LINK_RELEASE_REPO   optional: owner/name of the public downloads repository
+#                          (default qasimsabba/kawni-camera-link; On set's buttons name the same one).
+#
+# THE SAME FILE RUNS IN THE PUBLIC DOWNLOADS REPOSITORY (free Windows and Mac minutes).
+# GitHub gives a public repository its Actions minutes free, Windows and Mac included; a private one
+# pays 2x and 10x and stops when the month's minutes or the spending limit run out. Copy this file
+# unchanged to qasimsabba/kawni-camera-link as .github/workflows/camera-link.yml. There it:
+#   * checks out only tools/camera-link from this private repository (nothing else of it), and takes
+#     Sony's SDK from this repository's private "sony-sdk" release, both with the secret
+#     KAWNI_READ_TOKEN: a fine-grained token with "Contents: Read-only" on qasimsabba/kawni;
+#   * publishes the release in its own repository with its own token (no other secret needed).
+# Set the CAMERA_LINK_DOMAINS variable there too (the same value as here).
+name: Camera link helper
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "In the downloads repository: the branch of qasimsabba/kawni to build"
+        type: string
+        default: main
+      publish:
+        description: "Put the Windows and Mac downloads on the public release (On set's download buttons)"
+        type: boolean
+        default: true
+  push:
+    branches: ["release/**"]
+    paths:
+      - "tools/camera-link/**"
+      - ".github/workflows/camera-link.yml"
+
+permissions:
+  contents: read
+
+# The Sony SDK comes from, in order: the SONY_SDK_*_ZIP_URL secret, or else the assets of
+# qasimsabba/kawni's (private) GitHub release tagged "sony-sdk": the zip with "Win" in its name for
+# Windows and the one with "Mac" for macOS, exactly as downloaded from Sony (a RemoteCli.zip
+# inside it is unpacked too). With neither, the real build is skipped.
+
+jobs:
+  test:
+    if: ${{ github.repository == 'qasimsabba/kawni' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build without the Sony SDK and run the checks
+        run: |
+          cmake -S tools/camera-link -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j 4
+          ctest --test-dir build --output-on-failure
+
+  windows:
+    # Windows and macOS minutes cost 2x and 10x: build these only on demand.
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_owner == 'qasimsabba' }}
+    runs-on: windows-latest
+    outputs:
+      built: ${{ steps.sdk.outputs.have }}
+    env:
+      SDK_URL: ${{ secrets.SONY_SDK_WIN_ZIP_URL }}
+      GH_TOKEN: ${{ secrets.KAWNI_READ_TOKEN || github.token }}
+      SDK_PATTERN: "*[Ww]in*.zip"
+      DOMAINS: ${{ vars.CAMERA_LINK_DOMAINS || 'kawni.app' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Here: this branch. In the public downloads repository: only the helper's folder of the private
+          # repository, read with KAWNI_READ_TOKEN.
+          repository: qasimsabba/kawni
+          ref: ${{ github.repository == 'qasimsabba/kawni' && github.ref || inputs.source_ref }}
+          token: ${{ secrets.KAWNI_READ_TOKEN || github.token }}
+          sparse-checkout: /tools/camera-link/
+          sparse-checkout-cone-mode: false
+      - name: Get the Sony SDK (not stored in git)
+        id: sdk
+        shell: bash
+        env:
+          AUTH: ${{ secrets.SONY_SDK_AUTH_HEADER }}
+          SHA: ${{ secrets.SONY_SDK_WIN_SHA256 }}
+        run: |
+          set -e
+          if [ -n "$SDK_URL" ]; then
+            if [ -n "$AUTH" ]; then curl -fsSL -H "$AUTH" -o sdk.zip "$SDK_URL"; else curl -fsSL -o sdk.zip "$SDK_URL"; fi
+            if [ -n "$SHA" ]; then echo "$SHA  sdk.zip" | sha256sum -c -; fi
+          elif gh release download sony-sdk --repo qasimsabba/kawni --pattern "$SDK_PATTERN" --dir sdk-dl; then
+            mv "$(ls sdk-dl/* | head -1)" sdk.zip
+          else
+            echo "No Sony SDK (no secret, no matching asset on the sony-sdk release): skipping the real build."
+            echo "have=0" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          mkdir sdk-unpacked && unzip -q sdk.zip -d sdk-unpacked
+          HDR=$(find sdk-unpacked -path '*app/CRSDK/CameraRemote_SDK.h' | head -1)
+          if [ -z "$HDR" ]; then
+            INNER=$(find sdk-unpacked -name 'RemoteCli*.zip' | head -1)
+            test -n "$INNER" || { echo "No app/CRSDK/CameraRemote_SDK.h or RemoteCli.zip in the zip"; exit 1; }
+            mkdir sdk-inner && unzip -q "$INNER" -d sdk-inner
+            HDR=$(find sdk-inner -path '*app/CRSDK/CameraRemote_SDK.h' | head -1)
+          fi
+          test -n "$HDR" || { echo "No app/CRSDK/CameraRemote_SDK.h in the zip"; exit 1; }
+          echo "::notice::Pages allowed to reach the program: $DOMAINS"
+          echo "SONY_SDK_DIR=$(cd "$(dirname "$HDR")/../.." && pwd -W)" >> "$GITHUB_ENV"
+          echo "have=1" >> "$GITHUB_OUTPUT"
+      - name: Build
+        if: steps.sdk.outputs.have == '1'
+        shell: pwsh
+        run: |
+          cmake -S tools/camera-link -B build -A x64 "-DSONY_SDK_DIR=$env:SONY_SDK_DIR" "-DCAMERA_LINK_DOMAINS=$env:DOMAINS"
+          cmake --build build --config Release
+          ctest --test-dir build -C Release --output-on-failure
+      - name: Start it with the pretend camera (no window, answers on its port, quits when asked)
+        if: steps.sdk.outputs.have == '1'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath "build/Release/Kawni Camera Link.exe" -ArgumentList "--fake","--no-install" -PassThru
+          Start-Sleep -Seconds 4
+          $p.Refresh()
+          if ($p.HasExited) { throw "The program stopped by itself" }
+          if ($p.MainWindowHandle -ne 0) { throw "The program opened a window" }
+          $r = Invoke-WebRequest -UseBasicParsing http://127.0.0.1:47615/status
+          Write-Host $r.Content
+          if ($r.Content -notmatch '"type":"status"') { throw "No status answer" }
+          Invoke-WebRequest -UseBasicParsing -Method Post http://127.0.0.1:47615/quit | Out-Null
+          if (-not $p.WaitForExit(10000)) { $p.Kill(); throw "It did not quit when asked" }
+      - name: Put the program together
+        if: steps.sdk.outputs.have == '1'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist/KawniCameraLink | Out-Null
+          Copy-Item -Recurse build/Release/* dist/KawniCameraLink/
+          Remove-Item dist/KawniCameraLink/camera-link-tests.exe
+      - name: Make the installer (Inno Setup, free)
+        if: steps.sdk.outputs.have == '1'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          if (-not (Test-Path $iscc)) { throw "Inno Setup is not installed" }
+          $version = (Select-String -Path tools/camera-link/src/main.cpp -Pattern '#define CAMERA_LINK_VERSION "([^"]+)"').Matches[0].Groups[1].Value
+          & $iscc /Qp "/DAppVersion=$version" "/DSourceDir=$PWD\dist\KawniCameraLink" "/DOutputDir=$PWD\out" tools/camera-link/scripts/windows/installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "The installer did not build" }
+          Get-Item out/KawniCameraLink-Setup.exe | Format-List Name, Length
+      - name: Install it as a laptop would, update it, then uninstall it
+        if: steps.sdk.outputs.have == '1'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA "Programs\Kawni Camera Link"
+          $run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          function Listening { try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 3 http://127.0.0.1:47615/status).Content -match '"type":"status"' } catch { $false } }
+          function WaitFor($what, [scriptblock]$ok) { for ($i = 0; $i -lt 40; $i++) { if (& $ok) { return } ; Start-Sleep -Milliseconds 500 }; throw "Timed out: $what" }
+          foreach ($round in "install", "update") {
+            $p = Start-Process out/KawniCameraLink-Setup.exe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru -Wait
+            if ($p.ExitCode -ne 0) { throw "Setup ($round) ended with $($p.ExitCode)" }
+            if (-not (Test-Path (Join-Path $dir "Kawni Camera Link.exe"))) { throw "Not installed in $dir" }
+            if (-not (Test-Path (Join-Path $dir "CrAdapter"))) { throw "CrAdapter missing in $dir" }
+            WaitFor "it answers on 127.0.0.1:47615 after $round" { Listening }
+            WaitFor "it starts at sign-in after $round" { (Get-ItemProperty $run -ErrorAction SilentlyContinue).KawniCameraLink -like "*Kawni Camera Link.exe*--background" }
+            Write-Host "${round}: installed, running, starts at sign-in"
+          }
+          # A page on every domain in CAMERA_LINK_DOMAINS (and its sub-domains) may connect; any other page may not.
+          function Answer($o) { try { (Invoke-WebRequest -UseBasicParsing -Uri http://127.0.0.1:47615/status -Headers @{ Origin = $o }).StatusCode } catch { [int]$_.Exception.Response.StatusCode } }
+          foreach ($d in ($env:DOMAINS -split "," | ForEach-Object { $_.Trim().Trim(".") } | Where-Object { $_ })) {
+            foreach ($o in "https://$d", "https://app.$d") {
+              $code = Answer $o; Write-Host "$o -> $code"
+              if ($code -ne 200) { throw "A page on $o is refused" }
+            }
+          }
+          $code = Answer "https://studio.example"; Write-Host "https://studio.example -> $code"
+          if ($code -ne 403) { throw "A stranger's page is let in" }
+          Start-Process (Join-Path $dir "unins000.exe") -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
+          WaitFor "it stops after uninstall" { -not (Listening) }
+          WaitFor "it is off sign-in after uninstall" { -not (Get-ItemProperty $run -ErrorAction SilentlyContinue).KawniCameraLink }
+          Write-Host "uninstalled: stopped and off sign-in"
+      - name: Keep the program
+        if: steps.sdk.outputs.have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: KawniCameraLink-windows
+          path: out/KawniCameraLink-Setup.exe
+          retention-days: 14
+
+  macos:
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_owner == 'qasimsabba' }}
+    runs-on: macos-latest
+    outputs:
+      built: ${{ steps.sdk.outputs.have }}
+    env:
+      SDK_URL: ${{ secrets.SONY_SDK_MAC_ZIP_URL }}
+      GH_TOKEN: ${{ secrets.KAWNI_READ_TOKEN || github.token }}
+      SDK_PATTERN: "*[Mm]ac*.zip"
+      DOMAINS: ${{ vars.CAMERA_LINK_DOMAINS || 'kawni.app' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Here: this branch. In the public downloads repository: only the helper's folder of the private
+          # repository, read with KAWNI_READ_TOKEN.
+          repository: qasimsabba/kawni
+          ref: ${{ github.repository == 'qasimsabba/kawni' && github.ref || inputs.source_ref }}
+          token: ${{ secrets.KAWNI_READ_TOKEN || github.token }}
+          sparse-checkout: /tools/camera-link/
+          sparse-checkout-cone-mode: false
+      - name: Get the Sony SDK (not stored in git)
+        id: sdk
+        env:
+          AUTH: ${{ secrets.SONY_SDK_AUTH_HEADER }}
+          SHA: ${{ secrets.SONY_SDK_MAC_SHA256 }}
+        run: |
+          set -e
+          if [ -n "$SDK_URL" ]; then
+            if [ -n "$AUTH" ]; then curl -fsSL -H "$AUTH" -o sdk.zip "$SDK_URL"; else curl -fsSL -o sdk.zip "$SDK_URL"; fi
+            if [ -n "$SHA" ]; then echo "$SHA  sdk.zip" | shasum -a 256 -c -; fi
+          elif gh release download sony-sdk --repo qasimsabba/kawni --pattern "$SDK_PATTERN" --dir sdk-dl; then
+            mv "$(ls sdk-dl/* | head -1)" sdk.zip
+          else
+            echo "No Sony SDK (no secret, no matching asset on the sony-sdk release): skipping the real build."
+            echo "have=0" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          mkdir sdk-unpacked && unzip -q sdk.zip -d sdk-unpacked
+          HDR=$(find sdk-unpacked -path '*app/CRSDK/CameraRemote_SDK.h' | head -1)
+          if [ -z "$HDR" ]; then
+            INNER=$(find sdk-unpacked -name 'RemoteCli*.zip' | head -1)
+            test -n "$INNER" || { echo "No app/CRSDK/CameraRemote_SDK.h or RemoteCli.zip in the zip"; exit 1; }
+            mkdir sdk-inner && unzip -q "$INNER" -d sdk-inner
+            HDR=$(find sdk-inner -path '*app/CRSDK/CameraRemote_SDK.h' | head -1)
+          fi
+          test -n "$HDR" || { echo "No app/CRSDK/CameraRemote_SDK.h in the zip"; exit 1; }
+          echo "::notice::Pages allowed to reach the program: $DOMAINS"
+          echo "SONY_SDK_DIR=$(cd "$(dirname "$HDR")/../.." && pwd)" >> "$GITHUB_ENV"
+          echo "have=1" >> "$GITHUB_OUTPUT"
+      - name: Build (Intel and Apple silicon in one program)
+        if: steps.sdk.outputs.have == '1'
+        run: |
+          cmake -S tools/camera-link -B build -DCMAKE_BUILD_TYPE=Release \
+            "-DSONY_SDK_DIR=$SONY_SDK_DIR" "-DCAMERA_LINK_DOMAINS=$DOMAINS" "-DCMAKE_OSX_ARCHITECTURES=x86_64;arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.1
+          cmake --build build -j 4
+          ctest --test-dir build --output-on-failure
+          lipo -info build/camera-link
+      - name: Start it with the pretend camera (answers on its port, quits when asked)
+        if: steps.sdk.outputs.have == '1'
+        run: |
+          build/camera-link --fake --no-install > fake.log 2>&1 &
+          PID=$!
+          sleep 4
+          kill -0 $PID || { cat fake.log; echo "The program stopped by itself"; exit 1; }
+          curl -fsS http://127.0.0.1:47615/status | tee status.json
+          grep -q '"type":"status"' status.json
+          curl -fsS -X POST http://127.0.0.1:47615/quit
+          for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $PID 2>/dev/null || break; sleep 1; done
+          if kill -0 $PID 2>/dev/null; then kill $PID; echo "It did not quit when asked"; exit 1; fi
+      - name: Put the app together
+        if: steps.sdk.outputs.have == '1'
+        run: |
+          APP="dist/Kawni Camera Link.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
+          # As Sony's sample lays it out: libraries beside the program, CrAdapter in Contents/Frameworks beside it ...
+          cp -R build/camera-link build/*.dylib build/Contents "$APP/Contents/MacOS/"
+          # ... and again where an app keeps its frameworks.
+          cp -R build/Contents/Frameworks/CrAdapter "$APP/Contents/Frameworks/"
+          cp tools/camera-link/scripts/mac/Info.plist "$APP/Contents/Info.plist"
+          cp tools/camera-link/README.md "dist/README.md"
+          chmod +x "$APP/Contents/MacOS/camera-link"
+          # Every library signed, then the app (ad hoc: there is no developer account, so the Mac asks once: Open Anyway).
+          find "$APP" -name '*.dylib' -exec codesign --force --sign - {} \;
+          codesign --force --sign - "$APP/Contents/MacOS/camera-link"
+          codesign --force --sign - "$APP"
+          codesign --verify --verbose=2 "$APP"
+          # ditto keeps what a plain zip loses (execute bits, the app's own layout).
+          ditto -c -k --keepParent "$APP" KawniCameraLink-mac.zip
+      - name: Keep the program
+        if: steps.sdk.outputs.have == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: KawniCameraLink-mac
+          path: KawniCameraLink-mac.zip
+          retention-days: 14
+
+  publish:
+    # Puts the two downloads on the public release that On set's buttons open.
+    needs: [windows, macos]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && needs.windows.outputs.built == '1' && needs.macos.outputs.built == '1' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      # In the downloads repository: its own release, with its own token. Here: that repository, with
+      # CAMERA_LINK_RELEASE_TOKEN ("Contents: Read and write" on it).
+      REPO: ${{ github.repository != 'qasimsabba/kawni' && github.repository || (vars.CAMERA_LINK_RELEASE_REPO || 'qasimsabba/kawni-camera-link') }}
+      GH_TOKEN: ${{ github.repository != 'qasimsabba/kawni' && github.token || secrets.CAMERA_LINK_RELEASE_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Here: this branch. In the public downloads repository: only the helper's folder of the private
+          # repository, read with KAWNI_READ_TOKEN.
+          repository: qasimsabba/kawni
+          ref: ${{ github.repository == 'qasimsabba/kawni' && github.ref || inputs.source_ref }}
+          token: ${{ secrets.KAWNI_READ_TOKEN || github.token }}
+          sparse-checkout: /tools/camera-link/
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+      - name: Publish the downloads
+        run: |
+          set -e
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::No token to publish with (CAMERA_LINK_RELEASE_TOKEN): nothing published. The files are in this run's Artifacts."
+            exit 0
+          fi
+          VERSION=$(sed -n 's/^#define CAMERA_LINK_VERSION "\(.*\)"/\1/p' tools/camera-link/src/main.cpp)
+          TAG="v$VERSION-$GITHUB_RUN_NUMBER"
+          mkdir up
+          cp dl/KawniCameraLink-windows/KawniCameraLink-Setup.exe up/
+          cp dl/KawniCameraLink-mac/KawniCameraLink-mac.zip up/
+          (cd up && sha256sum KawniCameraLink-Setup.exe KawniCameraLink-mac.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          NOTES="Kawni Camera Link $VERSION. Windows: KawniCameraLink-Setup.exe (if Windows says it protected your PC: More info, Run anyway). Mac: KawniCameraLink-mac.zip (open the app; if the Mac cannot check it: System Settings, Privacy & Security, Open Anyway). Then press Link camera on Kawni's On set page. Built from ${GITHUB_SHA::12}."
+          gh release create "$TAG" up/* --repo "$REPO" --title "Kawni Camera Link $VERSION" --notes "$NOTES" --latest
+          for f in KawniCameraLink-Setup.exe KawniCameraLink-mac.zip; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -L "https://github.com/$REPO/releases/latest/download/$f")
+            echo "$f -> $code"
+            test "$code" = 200
+          done
